@@ -29,7 +29,7 @@
 #include <time.h>
 #include <sys/types.h>
 #include <sys/stat.h>
-#include <sys/random.h>
+#include <sys/syscall.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -255,7 +255,12 @@ static int fill_random(unsigned char *out, size_t len) {
   size_t done = 0;
 
   while(done < len) {
-    ssize_t n = getrandom(out + done, len - done, 0);
+#ifdef SYS_getrandom
+    ssize_t n = syscall(SYS_getrandom, out + done, len - done, 0);
+#else
+    ssize_t n = -1;
+    errno = ENOSYS;
+#endif
     if(n < 0) {
       if(errno == EINTR)
         continue;

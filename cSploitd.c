@@ -274,7 +274,13 @@ int main(int argc, char **argv) {
   if(remove_old_socket())
     return EXIT_FAILURE;
   
+#ifdef SOCK_CLOEXEC
   sockfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+  sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if(sockfd >= 0)
+    fcntl(sockfd, F_SETFD, FD_CLOEXEC);
+#endif
   
   if(sockfd < 0) {
     print( FATAL, "socket: %s", strerror(errno) );
@@ -345,7 +351,14 @@ int main(int argc, char **argv) {
   }
   
   while(1) {
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ < 21
+    clfd = accept(sockfd, NULL, NULL);
+    if(clfd >= 0)
+      fcntl(clfd, F_SETFD, FD_CLOEXEC);
+    if(clfd < 0) {
+#else
     if((clfd=accept4(sockfd, NULL, NULL, SOCK_CLOEXEC)) < 0) {
+#endif
       if(errno == EINTR)
         continue;
       if(errno == EMFILE || errno == ENFILE || errno == ECONNABORTED) {
