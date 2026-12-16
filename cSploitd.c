@@ -27,6 +27,8 @@
 #include <errno.h>
 #include <string.h>
 #include <pthread.h>
+#include <limits.h>
+#include <stdlib.h>
 
 #include <csploit/message.h>
 #include <csploit/logger.h>
@@ -40,6 +42,81 @@
 #include "authenticator.h"
 
 int sockfd;
+char daemon_base_dir[PATH_MAX];
+uid_t daemon_app_uid;
+int daemon_app_uid_set;
+
+int daemon_uid_allowed(uid_t uid) {
+  return uid == 0 || (daemon_app_uid_set && uid == daemon_app_uid);
+}
+
+/*
+ * Resolve the installation directory from /proc/self/exe and chdir()
+ * into it.  Everything the daemon opens by relative path (socket, log,
+ * users, handlers/, tools/) is anchored there; the caller's cwd (which
+ * a less privileged process could choose) is never trusted.
+ */
+static int enter_base_dir(void) {
+  ssize_t len;
+  char *slash;
+
+  len = readlink("/proc/self/exe", daemon_base_dir,
+                 sizeof(daemon_base_dir) - 1);
+  if(len < 0 || (size_t) len >= sizeof(daemon_base_dir) - 1) {
+    print( FATAL, "readlink /proc/self/exe: %s", strerror(errno) );
+    return -1;
+  }
+  daemon_base_dir[len] = '\0';
+
+  slash = strrchr(daemon_base_dir, '/');
+  if(!slash || slash == daemon_base_dir) {
+    print( FATAL, "cannot derive base directory from '%s'", daemon_base_dir );
+    return -1;
+  }
+  *slash = '\0';
+
+  if(chdir(daemon_base_dir)) {
+    print( FATAL, "chdir '%s': %s", daemon_base_dir, strerror(errno) );
+    return -1;
+  }
+  return 0;
+}
+
+/* Create a private (0700, root-owned) subdir of the base dir if missing;
+ * refuse symlinks and directories owned by anyone but root/app. */
+static int ensure_private_dir(const char *name) {
+  struct stat st;
+
+  if(mkdir(name, 0700) && errno != EEXIST) {
+    print( FATAL, "mkdir '%s': %s", name, strerror(errno) );
+    return -1;
+  }
+  if(lstat(name, &st) || !S_ISDIR(st.st_mode)) {
+    print( FATAL, "'%s' is not a directory", name );
+    return -1;
+  }
+  if(!daemon_uid_allowed(st.st_uid) || (st.st_mode & 0022)) {
+    print( FATAL, "'%s' has unsafe owner/mode (uid=%d mode=%o)",
+           name, (int) st.st_uid, (unsigned int) (st.st_mode & 0777) );
+    return -1;
+  }
+  return 0;
+}
+
+static int parse_app_uid(const char *value) {
+  char *end;
+  long uid;
+
+  errno = 0;
+  uid = strtol(value, &end, 10);
+  if(errno || !value[0] || *end || uid <= 0 || uid > 100000000L) {
+    print( FATAL, "invalid --app-uid value" );
+    return -1;
+  }
+  daemon_app_uid = (uid_t) uid;
+  daemon_app_uid_set = 1;
+  return 0;
+}
 
 /**
  * @brief delete an old socket
@@ -48,15 +125,15 @@ int sockfd;
 int remove_old_socket() {
   struct stat s;
   
-  if(!stat(SOCKET_PATH, &s)) {
+  if(!lstat(SOCKET_PATH, &s)) {
     // socket already exists
-    if(S_ISSOCK(s.st_mode)) {
+    if(S_ISSOCK(s.st_mode) && daemon_uid_allowed(s.st_uid)) {
       if(unlink(SOCKET_PATH)) {
         print( FATAL, "unlink: %s", strerror(errno) );
         return -1;
       }
     } else {
-      print( FATAL, "'%s' is not a socket, remove it manually", SOCKET_PATH );
+      print( FATAL, "'%s' is not a socket owned by root/app, remove it manually", SOCKET_PATH );
       return -1;
     }
   }
@@ -96,12 +173,40 @@ int main(int argc, char **argv) {
   int pipefd[2];
   int clfd;
   char deamonize;
-  
-  if(argc==2 && !strncmp(argv[1], "-f", 3)) {
-    deamonize=0;
-  } else {
-    deamonize=1;
+  int i;
+
+  deamonize=1;
+  daemon_app_uid_set=0;
+
+  for(i=1; i<argc; i++) {
+    if(!strcmp(argv[i], "-f")) {
+      deamonize=0;
+    } else if(!strncmp(argv[i], "--app-uid=", 10)) {
+      if(parse_app_uid(argv[i] + 10))
+        return EXIT_FAILURE;
+    } else if(!strncmp(argv[i], "--uid=", 6)) {
+      if(parse_app_uid(argv[i] + 6))
+        return EXIT_FAILURE;
+    } else if((!strcmp(argv[i], "--app-uid") || !strcmp(argv[i], "--uid")) &&
+              i + 1 < argc) {
+      if(parse_app_uid(argv[++i]))
+        return EXIT_FAILURE;
+    } else {
+      print( FATAL, "unknown argument '%s' (usage: cSploitd [-f] [--app-uid=<uid>])",
+             argv[i] );
+      return EXIT_FAILURE;
+    }
   }
+
+  /* Everything we create (socket, log, home/, tmp/) starts private.
+   * The old code did umask(0) and chmod()ed the socket 0666. */
+  umask(0077);
+
+  if(enter_base_dir())
+    return EXIT_FAILURE;
+
+  if(ensure_private_dir("home") || ensure_private_dir("tmp"))
+    return EXIT_FAILURE;
   
   if(deamonize) {
     if(pipe2(pipefd, O_CLOEXEC)) {
@@ -126,8 +231,6 @@ int main(int argc, char **argv) {
       return EXIT_SUCCESS;
     }
     close(pipefd[0]);
-  
-    umask(0);
 
     if(open_logfile(LOG_PATH)) {
       print( FATAL, "cannot open logfile");
@@ -159,7 +262,7 @@ int main(int argc, char **argv) {
   if(remove_old_socket())
     return EXIT_FAILURE;
   
-  sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
+  sockfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   
   if(sockfd < 0) {
     print( FATAL, "socket: %s", strerror(errno) );
@@ -181,22 +284,45 @@ int main(int argc, char **argv) {
     return EXIT_FAILURE;
   }
   
+  /*
+   * Socket permissions: 0600, owned by the app uid when one was given
+   * (root otherwise).  A root-owned 0600 socket would lock the app out;
+   * an app-owned 0600 socket lets exactly the app and root connect, and
+   * SO_PEERCRED below is the second, independent check.  Done before
+   * listen() so there is no window with looser permissions (umask 0077
+   * already makes bind() create it 0700 at most).
+   */
+  if(chown(SOCKET_PATH, daemon_app_uid_set ? daemon_app_uid : 0, (gid_t) -1) ||
+     chmod(SOCKET_PATH, 0600)) {
+    print( FATAL, "chown/chmod socket: %s", strerror(errno) );
+    close(sockfd);
+    unlink(SOCKET_PATH);
+    return EXIT_FAILURE;
+  }
+  {
+    struct stat st;
+    uid_t want = daemon_app_uid_set ? daemon_app_uid : 0;
+    if(stat(SOCKET_PATH, &st) || st.st_uid != want ||
+       (st.st_mode & 0777) != 0600) {
+      print( FATAL, "socket has unexpected owner/mode" );
+      close(sockfd);
+      unlink(SOCKET_PATH);
+      return EXIT_FAILURE;
+    }
+  }
+
   if(listen(sockfd, 16)) {
     print( FATAL, "listen: %s", strerror(errno) );
     close(sockfd);
     unlink(SOCKET_PATH);
     return EXIT_FAILURE;
   }
-  
+
   if(start_reaper()) {
     close(sockfd);
     unlink(SOCKET_PATH);
     return EXIT_FAILURE;
   }
-  
-#ifndef NDEBUG
-  chmod(SOCKET_PATH, 0666);
-#endif
   
   if(deamonize) {
     if(write(pipefd[1], "!", 1) != 1) {
@@ -207,7 +333,7 @@ int main(int argc, char **argv) {
   }
   
   while(1) {
-    if((clfd=accept(sockfd, NULL, NULL)) < 0) {
+    if((clfd=accept4(sockfd, NULL, NULL, SOCK_CLOEXEC)) < 0) {
       if(errno == EINTR)
         continue;
       if(errno == EMFILE || errno == ENFILE || errno == ECONNABORTED) {
@@ -224,9 +350,27 @@ int main(int argc, char **argv) {
       break;
     }
     
-    if(serve_new_client(clfd)) {
-      print( WARNING, "cannot serve new connection" );
-      close(clfd);
+    {
+      /* Only root or the app uid that launched us may even speak the
+       * protocol; everyone else is dropped before any message is read.
+       * This is independent of socket permissions and of the HMAC
+       * authentication that follows. */
+      struct ucred cred;
+      socklen_t cred_len = sizeof(cred);
+      cred.uid = (uid_t) -1;
+
+      if(getsockopt(clfd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) ||
+         cred_len != sizeof(cred) || !daemon_uid_allowed(cred.uid)) {
+        print( WARNING, "rejected connection from uid=%d",
+               (int) cred.uid );
+        close(clfd);
+        continue;
+      }
+
+      if(serve_new_client(clfd, cred.uid)) {
+        print( WARNING, "cannot serve new connection" );
+        close(clfd);
+      }
     }
   }
   

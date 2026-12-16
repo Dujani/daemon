@@ -19,6 +19,10 @@
 #define CONNECTION_H
 
 #include <pthread.h>
+#include <sys/types.h>
+#include <time.h>
+
+#include "auth_protocol.h"
 
 #include <csploit/list.h>
 #include <csploit/control.h>
@@ -36,6 +40,17 @@ typedef struct conn_node {
   
   uint16_t ctrl_seq;            ///< control messages sequence number.
   uint16_t child_id;            ///< child id counter.
+
+  uid_t peer_uid;               ///< SO_PEERCRED uid of the client
+
+  /* pending authentication challenge (auth protocol v2); guarded by
+   * control.mutex, nonce is single-use and cleared on any response */
+  char auth_user[AUTH_USERNAME_MAX + 1];
+  unsigned char auth_nonce[AUTH_NONCE_LEN];
+  time_t auth_deadline;
+  unsigned int auth_attempts;
+  char auth_pending:1;
+  char auth_user_known:1;
   
   char logged:1;                ///< is that client logged in ?
   char freeze:1;                ///< freeze connection ?
@@ -54,7 +69,7 @@ typedef struct conn_node {
 } conn_node;
 
 void close_connections(void);
-int serve_new_client(int);
+int serve_new_client(int, uid_t);
 
 extern struct connection_list {
   data_control control;

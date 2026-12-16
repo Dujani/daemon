@@ -286,7 +286,7 @@ void *connection_reader(void *arg) {
  * @param fd file descriptor of the new client
  * @returns 0 on success, -1 on error.
  */
-int serve_new_client(int fd) {
+int serve_new_client(int fd, uid_t peer_uid) {
   conn_node *c;
   pthread_t dummy;
   int writer_created, worker_created, reader_created, err;
@@ -328,6 +328,7 @@ int serve_new_client(int fd) {
 
   memset(c, 0, sizeof(conn_node));
   c->fd = fd;
+  c->peer_uid = peer_uid;
 
   if(control_init(&(c->control)))
     goto init_error;
