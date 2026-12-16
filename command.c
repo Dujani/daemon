@@ -31,6 +31,10 @@
 #include <stddef.h>
 #include <signal.h>
 #include <stdint.h>
+#include <limits.h>
+#include <ctype.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 
 #include "cSploitd.h"
 
@@ -290,6 +294,413 @@ struct cmd_start_data *extract_start_data(message *m, char skip_argv0) {
   return NULL;
 }
 
+
+/*
+ * Command execution policy.
+ *
+ * "raw" and "blind" let the client choose the program, so they are
+ * restricted to an allowlist of absolute programs that the Java side
+ * actually uses (audited in fix-java):
+ *   system programs (resolved only in fixed system dirs):
+ *     iptables (IPTables), ip (Ip), du (SettingsFragment),
+ *     test/mount (ExecChecker), rm (UpdateService/wipe),
+ *     which (UpdateService/Ruby), touch/chmod (ExecChecker, replacing
+ *     the old "sh -c 'touch && chmod && test && rm'"),
+ *     sysctl (replacing "sh -c 'echo 1 > /proc/sys/.../ip_forward'").
+ *   Ruby/MSF programs (resolved only in the validated client PATH
+ *   dirs, i.e. ruby/bin and the MSF root): gem, bundle, ruby.
+ * Notably absent: "sh".  An authenticated client therefore cannot get
+ * an arbitrary root shell through raw/blind any more; Java must use
+ * the individual allowlisted commands above instead of Shell.
+ * Other handlers run their fixed argv0 (tools/... under the base dir,
+ * or a bare name like msfrpcd resolved in the validated PATH).
+ *
+ * Environment is built from scratch: fixed PATH, HOME/TMPDIR under the
+ * base dir (or a validated client HOME), LANG/USER/LOGNAME.  The only
+ * client variables accepted are PATH (entries validated: absolute, no
+ * "..", trusted owner/mode), HOME (validated dir) and RUBYLIB
+ * (absolute entries).  LD_*, and anything else, is rejected, so the
+ * client cannot inject a dynamic-linker or interpreter preload into a
+ * root child.  Children execve() an absolute path with a fixed cwd
+ * (base dir or the handler workdir under it) and no inherited fds
+ * beyond stdio.
+ */
+#define FIXED_PATH "/system/bin:/system/xbin:/vendor/bin:/product/bin"
+static const char *const system_dirs[] = {
+  "/system/bin", "/system/xbin", "/vendor/bin", "/product/bin",
+  "/bin", "/usr/bin", NULL
+};
+static const char *const system_cmds[] = {
+  "iptables", "ip", "du", "test", "mount", "rm", "which",
+  "touch", "chmod", "sysctl", NULL
+};
+static const char *const path_cmds[] = {
+  "gem", "bundle", "ruby", NULL
+};
+
+struct child_env {
+  char **envp;
+  char **path_dirs;      /* validated client PATH dirs */
+  int n_path_dirs;
+  char *resolved;        /* absolute program path */
+  char *cwd;             /* absolute working directory */
+};
+
+static void free_child_env(struct child_env *e) {
+  int i;
+  if(!e)
+    return;
+  if(e->envp) {
+    for(i = 0; e->envp[i]; i++)
+      free(e->envp[i]);
+    free(e->envp);
+  }
+  if(e->path_dirs) {
+    for(i = 0; i < e->n_path_dirs; i++)
+      free(e->path_dirs[i]);
+    free(e->path_dirs);
+  }
+  free(e->resolved);
+  free(e->cwd);
+  free(e);
+}
+
+static int in_list(const char *const *list, const char *value) {
+  int i;
+  for(i = 0; list[i]; i++)
+    if(!strcmp(list[i], value))
+      return 1;
+  return 0;
+}
+
+static int has_dotdot(const char *path) {
+  const char *p = path;
+  while(*p) {
+    const char *slash = strchr(p, '/');
+    size_t len = slash ? (size_t) (slash - p) : strlen(p);
+    if(len == 2 && p[0] == '.' && p[1] == '.')
+      return 1;
+    if(!slash)
+      break;
+    p = slash + 1;
+  }
+  return 0;
+}
+
+/* dir/executable owned by root/app, not group/world writable */
+static int trusted_path(const char *path, int want_dir) {
+  struct stat st;
+
+  if(stat(path, &st))
+    return 0;
+  if(want_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))
+    return 0;
+  if(!daemon_uid_allowed(st.st_uid) || (st.st_mode & 0022))
+    return 0;
+  if(!want_dir && access(path, X_OK))
+    return 0;
+  return 1;
+}
+
+static char *resolve_in_dirs(const char *name, const char *const *dirs,
+                             int n_dirs) {
+  char candidate[PATH_MAX];
+  int i;
+
+  for(i = 0; i < n_dirs && dirs[i]; i++) {
+    if(snprintf(candidate, sizeof(candidate), "%s/%s", dirs[i], name) >=
+       (int) sizeof(candidate))
+      continue;
+    if(trusted_path(candidate, 0))
+      return strdup(candidate);
+  }
+  return NULL;
+}
+
+static int split_colon_dirs(const char *value, char ***out_dirs,
+                            int *out_count, int validate_dirs) {
+  char *copy, *saveptr, *tok;
+  char **dirs;
+  int count, cap;
+
+  *out_dirs = NULL;
+  *out_count = 0;
+  copy = strdup(value);
+  if(!copy)
+    return -1;
+  cap = 8;
+  count = 0;
+  dirs = malloc(sizeof(char *) * cap);
+  if(!dirs) {
+    free(copy);
+    return -1;
+  }
+
+  for(tok = strtok_r(copy, ":", &saveptr); tok;
+      tok = strtok_r(NULL, ":", &saveptr)) {
+    if(tok[0] != '/' || has_dotdot(tok) || strlen(tok) > 512 ||
+       (validate_dirs && !trusted_path(tok, 1))) {
+      print( ERROR, "rejecting unsafe PATH/RUBYLIB entry" );
+      goto error;
+    }
+    if(count == cap) {
+      char **bigger;
+      cap *= 2;
+      if(cap > 64)
+        goto error;
+      bigger = realloc(dirs, sizeof(char *) * cap);
+      if(!bigger)
+        goto error;
+      dirs = bigger;
+    }
+    dirs[count] = strdup(tok);
+    if(!dirs[count])
+      goto error;
+    count++;
+  }
+  free(copy);
+  *out_dirs = dirs;
+  *out_count = count;
+  return 0;
+
+  error:
+  while(count > 0)
+    free(dirs[--count]);
+  free(dirs);
+  free(copy);
+  return -1;
+}
+
+static char *join_env(const char *key, const char *value) {
+  char *out;
+  if(asprintf(&out, "%s=%s", key, value) == -1)
+    return NULL;
+  return out;
+}
+
+/*
+ * Build the sanitized child environment from the client-supplied
+ * entries (string array starting at env_start, may be NULL).
+ */
+static struct child_env *build_child_env(message *msg,
+                                         struct cmd_start_info *info,
+                                         char *env_start) {
+  struct child_env *e;
+  char *client_home = NULL, *client_rubylib = NULL, *client_path = NULL;
+  char *cur, *path_value = NULL;
+  int i, n_env;
+
+  e = calloc(1, sizeof(struct child_env));
+  if(!e)
+    return NULL;
+
+  for(cur = env_start; cur;
+      cur = string_array_next(msg, info->data, cur)) {
+    char *eq = strchr(cur, '=');
+    size_t key_len;
+    char **slot;
+
+    if(!eq || eq == cur) {
+      print( ERROR, "malformed environment entry" );
+      goto error;
+    }
+    key_len = (size_t) (eq - cur);
+    if(key_len == 4 && !strncmp(cur, "HOME", 4))
+      slot = &client_home;
+    else if(key_len == 4 && !strncmp(cur, "PATH", 4))
+      slot = &client_path;
+    else if(key_len == 7 && !strncmp(cur, "RUBYLIB", 7))
+      slot = &client_rubylib;
+    else {
+      /* LD_PRELOAD and friends end here */
+      print( ERROR, "environment variable not allowed" );
+      goto error;
+    }
+    if(*slot) {
+      print( ERROR, "duplicate environment variable" );
+      goto error;
+    }
+    if(!eq[1] || strlen(eq + 1) > 4096) {
+      print( ERROR, "environment value missing or too long" );
+      goto error;
+    }
+    *slot = strdup(eq + 1);
+    if(!*slot)
+      goto error;
+  }
+
+  if(client_path) {
+    if(split_colon_dirs(client_path, &e->path_dirs, &e->n_path_dirs, 1))
+      goto error;
+  }
+  if(client_home &&
+     (client_home[0] != '/' || has_dotdot(client_home) ||
+      !trusted_path(client_home, 1))) {
+    print( ERROR, "rejecting unsafe HOME" );
+    goto error;
+  }
+  if(client_rubylib) {
+    char **dirs;
+    int n_dirs, j;
+    if(split_colon_dirs(client_rubylib, &dirs, &n_dirs, 0))
+      goto error;
+    for(j = 0; j < n_dirs; j++)
+      free(dirs[j]);
+    free(dirs);
+  }
+
+  /* PATH = fixed dirs + validated client dirs */
+  {
+    size_t len = strlen(FIXED_PATH) + 1;
+    for(i = 0; i < e->n_path_dirs; i++)
+      len += strlen(e->path_dirs[i]) + 1;
+    path_value = malloc(len);
+    if(!path_value)
+      goto error;
+    strcpy(path_value, FIXED_PATH);
+    for(i = 0; i < e->n_path_dirs; i++) {
+      strcat(path_value, ":");
+      strcat(path_value, e->path_dirs[i]);
+    }
+  }
+
+  e->envp = calloc(8, sizeof(char *));
+  if(!e->envp)
+    goto error;
+  n_env = 0;
+  e->envp[n_env++] = join_env("PATH", path_value);
+  if(client_home) {
+    e->envp[n_env++] = join_env("HOME", client_home);
+  } else {
+    char home[PATH_MAX];
+    snprintf(home, sizeof(home), "%s/home", daemon_base_dir);
+    e->envp[n_env++] = join_env("HOME", home);
+  }
+  {
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s/tmp", daemon_base_dir);
+    e->envp[n_env++] = join_env("TMPDIR", tmp);
+  }
+  e->envp[n_env++] = join_env("LANG", "C.UTF-8");
+  e->envp[n_env++] = join_env("USER", "root");
+  e->envp[n_env++] = join_env("LOGNAME", "root");
+  if(client_rubylib)
+    e->envp[n_env++] = join_env("RUBYLIB", client_rubylib);
+  e->envp[n_env] = NULL;
+  for(i = 0; i < n_env; i++)
+    if(!e->envp[i])
+      goto error;
+
+  free(client_home);
+  free(client_rubylib);
+  free(client_path);
+  free(path_value);
+  return e;
+
+  error:
+  free(client_home);
+  free(client_rubylib);
+  free(client_path);
+  free(path_value);
+  free_child_env(e);
+  return NULL;
+}
+
+/*
+ * Resolve the program to an absolute, trusted path.
+ * raw/blind: client-chosen argv0, allowlist only.
+ * other handlers: their fixed argv0.
+ */
+static int resolve_program(handler *h, struct cmd_start_data *data,
+                           struct child_env *e) {
+  int is_raw_blind = !strcmp(h->name, "raw") || !strcmp(h->name, "blind");
+  const char *argv0 = data->argv[0];
+
+  if(is_raw_blind) {
+    const char *base = strrchr(argv0, '/');
+    base = base ? base + 1 : argv0;
+
+    if(!base[0]) {
+      print( ERROR, "empty command" );
+      return -1;
+    }
+    if(strchr(argv0, '/')) {
+      /* absolute path only, and only where the allowlist allows it */
+      char dir[PATH_MAX];
+      size_t dir_len = (size_t) (base - argv0 - 1);
+      int dir_ok = 0, i;
+
+      if(argv0[0] != '/' || dir_len == 0 || dir_len >= sizeof(dir) ||
+         has_dotdot(argv0)) {
+        print( ERROR, "command path not allowed" );
+        return -1;
+      }
+      memcpy(dir, argv0, dir_len);
+      dir[dir_len] = '\0';
+      if(in_list(system_cmds, base) && in_list(system_dirs, dir))
+        dir_ok = 1;
+      if(in_list(path_cmds, base)) {
+        for(i = 0; i < e->n_path_dirs; i++)
+          if(!strcmp(e->path_dirs[i], dir))
+            dir_ok = 1;
+      }
+      if(!dir_ok || !trusted_path(argv0, 0)) {
+        print( ERROR, "command '%s' not in allowlist", base );
+        return -1;
+      }
+      e->resolved = strdup(argv0);
+    } else if(in_list(system_cmds, base)) {
+      e->resolved = resolve_in_dirs(base, system_dirs, 6);
+    } else if(in_list(path_cmds, base)) {
+      e->resolved = resolve_in_dirs(base,
+                                    (const char *const *) e->path_dirs,
+                                    e->n_path_dirs);
+    } else {
+      print( ERROR, "command '%s' not in allowlist", base );
+      return -1;
+    }
+  } else if(!strchr(argv0, '/')) {
+    /* bare fixed name (msfrpcd): validated client PATH, then system */
+    e->resolved = resolve_in_dirs(argv0,
+                                  (const char *const *) e->path_dirs,
+                                  e->n_path_dirs);
+    if(!e->resolved)
+      e->resolved = resolve_in_dirs(argv0, system_dirs, 6);
+  } else {
+    char candidate[PATH_MAX];
+    int written;
+    if(h->workdir)
+      written = snprintf(candidate, sizeof(candidate), "%s/%s/%s",
+                         daemon_base_dir, h->workdir, argv0);
+    else
+      written = snprintf(candidate, sizeof(candidate), "%s/%s",
+                         daemon_base_dir, argv0);
+    if(written >= (int) sizeof(candidate) || !trusted_path(candidate, 0)) {
+      print( ERROR, "handler program '%s' missing or untrusted", argv0 );
+      return -1;
+    }
+    e->resolved = strdup(candidate);
+  }
+
+  if(!e->resolved) {
+    print( ERROR, "cannot resolve program for handler '%s'", h->name );
+    return -1;
+  }
+
+  /* fixed cwd: handler workdir under the base dir, else the base dir */
+  if(h->workdir) {
+    if(asprintf(&e->cwd, "%s/%s", daemon_base_dir, h->workdir) == -1)
+      return -1;
+  } else {
+    e->cwd = strdup(daemon_base_dir);
+  }
+  if(!e->cwd || !trusted_path(e->cwd, 1)) {
+    print( ERROR, "working directory missing or untrusted" );
+    return -1;
+  }
+  return 0;
+}
+
 /**
  * @brief handle a start command request.
  * @param msg the request ::message.
@@ -298,6 +709,7 @@ struct cmd_start_data *extract_start_data(message *m, char skip_argv0) {
  */
 message *on_cmd_start(conn_node *conn, message *msg) {
   struct cmd_start_data *data;
+  struct child_env *cenv;
   char *cmd;
   handler *h;
   child_node *c;
@@ -310,16 +722,20 @@ message *on_cmd_start(conn_node *conn, message *msg) {
   
   c = NULL;
   cmd = NULL;
+  cenv = NULL;
+  pid = 0;
+  seq = 0;
+  h = NULL;
   // ensure to set piped fd to invalid one,
   // or close(2) will close unexpected fd. ( like our stdin if 0 )
   pin[0] = pin[1] = pout[0] = pout[1] = perr[0] = perr[1] = pexec[0] = pexec[1] = -1;
-  request_info = (struct cmd_start_info *)msg->data;
   data=NULL;
 
   if(!msg || !msg->data || msg->head.size < sizeof(struct cmd_start_info)) {
     print( ERROR, "message too small for cmd_start_info" );
     goto start_fail;
   }
+  request_info = (struct cmd_start_info *)msg->data;
 
   {
     child_node *existing;
@@ -334,7 +750,6 @@ message *on_cmd_start(conn_node *conn, message *msg) {
       goto start_fail;
     }
   }
-  pid = 0;
   seq = msg->head.seq;
   
   c = create_child(conn);
@@ -362,23 +777,37 @@ message *on_cmd_start(conn_node *conn, message *msg) {
   if(cmd) {
     data->argv[0] = cmd;
   }
+
+  /* sanitized environment + allowlisted absolute program + fixed cwd,
+   * all decided in the parent before fork() */
+  cenv = build_child_env(msg, request_info, data->env_start);
+  if(!cenv) {
+    print( ERROR, "cannot build sanitized environment" );
+    goto start_fail;
+  }
+  if(resolve_program(h, data, cenv))
+    goto start_fail;
+  if(data->free_argv0)
+    free(data->argv[0]);
+  data->argv[0] = cenv->resolved;
+  data->free_argv0 = 0;
   
   if(pipe2(pexec, O_CLOEXEC)) {
     print( ERROR, "exec pipe: %s", strerror(errno) );
     goto start_fail;
   }
   
-  if(h->have_stdin && pipe(pin)) {
+  if(h->have_stdin && pipe2(pin, O_CLOEXEC)) {
     print( ERROR, "input pipe: %s", strerror(errno) );
     goto start_fail;
   }
   
-  if(h->have_stdout && pipe(pout)) {
+  if(h->have_stdout && pipe2(pout, O_CLOEXEC)) {
     print( ERROR, "output pipe: %s", strerror(errno) );
     goto start_fail;
   }
   
-  if(pipe(perr)) {
+  if(pipe2(perr, O_CLOEXEC)) {
     print( ERROR, "error pipe: %s", strerror(errno));
     goto start_fail;
   }
@@ -388,65 +817,67 @@ message *on_cmd_start(conn_node *conn, message *msg) {
     print( ERROR, "fork: %s", strerror(errno) );
     goto start_fail;
   } else if(!pid) {
-    // child
+    // child: only async-signal-safe-ish calls from here to execve().
+    // The exec-error pipe is moved to fd 3 (FD_CLOEXEC: it closes on a
+    // successful exec, which is how the parent knows we made it), then
+    // every other inherited fd is closed so root children never leak
+    // the listening socket, client sockets or the log file.
+    int err_no;
+
     close(pexec[0]);
-    close(pin[1]);
-    close(pout[0]);
-    close(perr[0]);
-    
+    if(pin[1] >= 0) close(pin[1]);
+    if(pout[0] >= 0) close(pout[0]);
+    if(perr[0] >= 0) close(perr[0]);
+
     if(pin[0] == -1 || pout[1] == -1) {
-      i= open("/dev/null", O_RDWR);
-      
+      i = open("/dev/null", O_RDWR | O_CLOEXEC);
+      if(i < 0)
+        goto error;
       if(pin[0] == -1)
-        pin[0] = dup(i);
+        pin[0] = i;
       if(pout[1] == -1)
-        pout[1] = dup(i);
-      
-      close(i);
+        pout[1] = (pin[0] == i) ? dup(i) : i;
+      if(pin[0] != i && pout[1] != i)
+        close(i);
     }
-    
-    if(h->workdir && chdir(h->workdir)) {
-      print ( ERROR, "chdir: %s", strerror(errno));
+
+    if(dup2(pin[0], STDIN_FILENO) < 0 ||
+       dup2(pout[1], STDOUT_FILENO) < 0 ||
+       dup2(perr[1], STDERR_FILENO) < 0)
       goto error;
-    }
-    
-    dup2(pin[0], STDIN_FILENO);
-    
-    close(pin[0]);
-    
-    dup2(pout[1], STDOUT_FILENO);
-    
-    close(pout[1]);
-    
-    dup2(perr[1], STDERR_FILENO);
-    
-    close(perr[1]);
-    
-    cmd = data->env_start;
-    
-    while(cmd) {
-      if(!strchr(cmd, '=') || cmd[0] == '=') {
-        print( ERROR, "malformed environment entry");
+
+    if(pexec[1] != 3) {
+      if(dup2(pexec[1], 3) < 0)
         goto error;
-      }
-      if(putenv(cmd)) {
-        print( ERROR, "putenv: %s", strerror(errno));
-        goto error;
-      }
-      cmd=string_array_next(msg, request_info->data, cmd);
+      pexec[1] = 3;
     }
-    
-    execvp(data->argv[0], data->argv);
-    print( ERROR, "execvp: %s", strerror(errno));
-    
+
+#ifdef SYS_close_range
+    syscall(SYS_close_range, 4, ~0U, 0);
+#else
+    {
+      long max_fd = sysconf(_SC_OPEN_MAX);
+      long fd;
+      if(max_fd < 0 || max_fd > 65536)
+        max_fd = 65536;
+      for(fd = 4; fd < max_fd; fd++)
+        close((int) fd);
+    }
+#endif
+
+    umask(0027);
+
+    if(chdir(cenv->cwd))
+      goto error;
+
+    execve(cenv->resolved, data->argv, cenv->envp);
+
     error:
-    
-    write(pexec[1], "!", 1);
-    close(STDIN_FILENO);
-    close(STDOUT_FILENO);
-    close(STDERR_FILENO);
-    close(pexec[1]);
-    exit(-1);
+    err_no = errno ? errno : EIO;
+    if(write(pexec[1], &err_no, sizeof(err_no)) < 0) {
+      /* parent will see a broken pipe and report CMD_FAIL anyway */
+    }
+    _exit(127);
   } else {
     // parent
     close(pexec[1]); pexec[1] = -1;
@@ -456,15 +887,19 @@ message *on_cmd_start(conn_node *conn, message *msg) {
 
     free_start_data(data);
     data = NULL;
+    free_child_env(cenv);
+    cenv = NULL;
 
     {
       ssize_t exec_read;
-      char exec_byte;
+      int child_errno = 0;
       do {
-        exec_read = read(pexec[0], &exec_byte, 1);
+        exec_read = read(pexec[0], &child_errno, sizeof(child_errno));
       } while(exec_read < 0 && errno == EINTR);
       if(exec_read != 0) {
         /* child reported an exec failure (or the pipe broke) */
+        if(exec_read == (ssize_t) sizeof(child_errno) && child_errno)
+          print( ERROR, "execve: %s", strerror(child_errno) );
         close(pexec[0]); pexec[0] = -1;
         waitpid(pid, NULL, 0);
         pid = 0;
@@ -533,6 +968,7 @@ message *on_cmd_start(conn_node *conn, message *msg) {
   }
   if(data)
     free_start_data(data);
+  free_child_env(cenv);
   if(pexec[0] >= 0) close(pexec[0]);
   if(pexec[1] >= 0) close(pexec[1]);
   if(pin[0] >= 0) close(pin[0]);

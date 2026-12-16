@@ -240,6 +240,18 @@ int main(int argc, char **argv) {
     close(STDIN_FILENO);
     close(STDOUT_FILENO);
     close(STDERR_FILENO);
+    /* keep 0/1/2 occupied by /dev/null so sockets and pipes never
+     * land on the stdio fds (which would corrupt child dup2 setup) */
+    {
+      int nullfd = open("/dev/null", O_RDWR);
+      if(nullfd >= 0) {
+        dup2(nullfd, STDIN_FILENO);
+        dup2(nullfd, STDOUT_FILENO);
+        dup2(nullfd, STDERR_FILENO);
+        if(nullfd > STDERR_FILENO)
+          close(nullfd);
+      }
+    }
 
     set_logger(file_logger);
 
