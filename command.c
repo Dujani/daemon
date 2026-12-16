@@ -29,6 +29,8 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <stddef.h>
+#include <signal.h>
+#include <stdint.h>
 
 #include "cSploitd.h"
 
@@ -50,34 +52,49 @@
  * @returns 0 on success, -1 on error.
  */
 int on_cmd_stderr(child_node *c, char *line) {
-  message *m;
-  struct cmd_stderr_info *stderr_info;
-  size_t len;
-  uint16_t seq;
-  
-  seq = get_sequence(&(c->conn->ctrl_seq), &(c->conn->control.mutex));
-  
-  len = strlen(line) + 1;
-  
-  m = create_message(seq, sizeof(struct cmd_stderr_info) + len, CTRL_ID);
-  
-  if(!m) {
-    print(ERROR, "cannot create messages");
+  /* Chunk long lines: the protocol size field is uint16_t and a single
+   * stderr line can be far longer than 64 KiB.  The old code reserved a
+   * truncated size and memcpy()ed the whole line over the heap. */
+  const size_t max_chunk = (size_t) UINT16_MAX - sizeof(struct cmd_stderr_info) - 1;
+  size_t total, offset;
+
+  if(!c || !line)
     return -1;
-  }
-  
-  stderr_info = (struct cmd_stderr_info *) m->data;
-  stderr_info->cmd_action = CMD_STDERR;
-  stderr_info->id = c->id;
-  memcpy(stderr_info->line, line, len);
-  
-  if(enqueue_message(&(c->conn->outcoming), m)) {
-    print(ERROR, "cannot enqueue messages");
-    dump_message(m);
-    free_message(m);
-    return -1;
-  }
-  
+
+  total = strlen(line);
+  offset = 0;
+
+  do {
+    message *m;
+    struct cmd_stderr_info *stderr_info;
+    size_t chunk = total - offset;
+    uint16_t seq;
+
+    if(chunk > max_chunk)
+      chunk = max_chunk;
+
+    seq = get_sequence(&(c->conn->ctrl_seq), &(c->conn->control.mutex));
+    m = create_message(seq, sizeof(struct cmd_stderr_info) + chunk + 1, CTRL_ID);
+    if(!m) {
+      print(ERROR, "cannot create messages");
+      return -1;
+    }
+
+    stderr_info = (struct cmd_stderr_info *) m->data;
+    stderr_info->cmd_action = CMD_STDERR;
+    stderr_info->id = c->id;
+    memcpy(stderr_info->line, line + offset, chunk);
+    stderr_info->line[chunk] = '\0';
+
+    if(enqueue_message(&(c->conn->outcoming), m)) {
+      print(ERROR, "cannot enqueue messages");
+      free_message(m);
+      return -1;
+    }
+
+    offset += chunk;
+  } while(offset < total);
+
   return 0;
 }
 
@@ -127,7 +144,6 @@ int on_child_done(child_node *c, int status) {
   
   if(enqueue_message(&(c->conn->outcoming), msg)) {
     print( ERROR, "cannot enqueue messages" );
-    dump_message(msg);
     free_message(msg);
     return -1;
   }
@@ -186,9 +202,24 @@ struct cmd_start_data *extract_start_data(message *m, char skip_argv0) {
   struct cmd_start_data *data;
   struct cmd_start_info *start_info;
   
+  if(!m || !m->data || m->head.size < sizeof(struct cmd_start_info)) {
+    print( ERROR, "message too small for cmd_start_info");
+    return NULL;
+  }
+
   start_info = (struct cmd_start_info *) m->data;
-  
+
+  if(start_info->argc > 128) {
+    print( ERROR, "argc too large ( argc=%d )", start_info->argc);
+    return NULL;
+  }
+
   n = string_array_size(m, start_info->data);
+
+  if(n < 0) {
+    print( ERROR, "malformed string array");
+    return NULL;
+  }
   
   if(!n && !skip_argv0) {
     print( ERROR, "empty array");
@@ -241,6 +272,11 @@ struct cmd_start_data *extract_start_data(message *m, char skip_argv0) {
     }
   }
   
+  if(i < data->argc) {
+    print( ERROR, "argv truncated ( got=%d, argc=%d )", i, data->argc);
+    goto error;
+  }
+
   if(arg) {
     data->env_start = string_array_next(m, start_info->data, arg);
   }
@@ -279,6 +315,25 @@ message *on_cmd_start(conn_node *conn, message *msg) {
   pin[0] = pin[1] = pout[0] = pout[1] = perr[0] = perr[1] = pexec[0] = pexec[1] = -1;
   request_info = (struct cmd_start_info *)msg->data;
   data=NULL;
+
+  if(!msg || !msg->data || msg->head.size < sizeof(struct cmd_start_info)) {
+    print( ERROR, "message too small for cmd_start_info" );
+    goto start_fail;
+  }
+
+  {
+    child_node *existing;
+    int child_count = 0;
+    pthread_mutex_lock(&(conn->children.control.mutex));
+    for(existing=(child_node *)conn->children.list.head; existing;
+        existing=(child_node *)existing->next)
+      child_count++;
+    pthread_mutex_unlock(&(conn->children.control.mutex));
+    if(child_count >= 64) {
+      print( ERROR, "too many children for this connection" );
+      goto start_fail;
+    }
+  }
   pid = 0;
   seq = msg->head.seq;
   
@@ -370,8 +425,12 @@ message *on_cmd_start(conn_node *conn, message *msg) {
     cmd = data->env_start;
     
     while(cmd) {
+      if(!strchr(cmd, '=') || cmd[0] == '=') {
+        print( ERROR, "malformed environment entry");
+        goto error;
+      }
       if(putenv(cmd)) {
-        print( ERROR, "putenv(\"%s\"): %s", cmd, strerror(errno));
+        print( ERROR, "putenv: %s", strerror(errno));
         goto error;
       }
       cmd=string_array_next(msg, request_info->data, cmd);
@@ -390,39 +449,54 @@ message *on_cmd_start(conn_node *conn, message *msg) {
     exit(-1);
   } else {
     // parent
-    close(pexec[1]);
-    close(pin[0]);
-    close(pout[1]);
-    close(perr[1]);
-    
+    close(pexec[1]); pexec[1] = -1;
+    close(pin[0]);   pin[0] = -1;
+    close(pout[1]);  pout[1] = -1;
+    close(perr[1]);  perr[1] = -1;
+
     free_start_data(data);
     data = NULL;
-    
-    if(read(pexec[0], &i, 1)) {
-      waitpid(pid, NULL, 0);
-      goto start_fail;
+
+    {
+      ssize_t exec_read;
+      char exec_byte;
+      do {
+        exec_read = read(pexec[0], &exec_byte, 1);
+      } while(exec_read < 0 && errno == EINTR);
+      if(exec_read != 0) {
+        /* child reported an exec failure (or the pipe broke) */
+        close(pexec[0]); pexec[0] = -1;
+        waitpid(pid, NULL, 0);
+        pid = 0;
+        goto start_fail;
+      }
     }
 #ifndef NDEBUG
     print( DEBUG, "successfully started a child for '%s' (pid=%d)", h->name, pid );
 #endif
-    close(pexec[0]);
+    close(pexec[0]); pexec[0] = -1;
   }
-  
+
   c->pid = pid;
   
-  if(h->have_stdin)
+  if(h->have_stdin) {
     c->stdin_fd = pin[1];
-  
-  if(h->have_stdout)
+    pin[1] = -1;
+  }
+
+  if(h->have_stdout) {
     c->stdout_fd = pout[0];
-  
+    pout[0] = -1;
+  }
+
   c->stderr_fd = perr[0];
+  perr[0] = -1;
   
   pthread_mutex_lock(&(conn->children.control.mutex));
-  if(pthread_create(&(c->tid), NULL, &handle_child, c)) {
-    i=errno;
+  i = pthread_create(&(c->tid), NULL, &handle_child, c);
+  if(i) {
     pthread_mutex_unlock(&(conn->children.control.mutex));
-    print( ERROR, "pthread_craete: %s", strerror(i) );
+    print( ERROR, "pthread_create: %s", strerror(i) );
     goto start_fail;
   }
   list_add(&(conn->children.list), (node *)c);
@@ -431,10 +505,14 @@ message *on_cmd_start(conn_node *conn, message *msg) {
   pthread_cond_broadcast(&(conn->children.control.cond));
   
   msg = create_message(seq, sizeof(struct cmd_started_info), CTRL_ID);
-  
+
   if(!msg) {
+    /* The child thread owns c now and will clean it up; freeing it here
+     * (the old start_fail path) was a use-after-free.  Kill the process
+     * and report failure with a NULL reply instead. */
     print( ERROR, "cannot create messages" );
-    goto start_fail;
+    kill(pid, SIGKILL);
+    return NULL;
   }
   
   reply_info = (struct cmd_started_info *)msg->data;
@@ -444,25 +522,30 @@ message *on_cmd_start(conn_node *conn, message *msg) {
   return msg;
   
   start_fail:
-  if(c)
+  if(c) {
+    if(c->stdin_fd >= 0)
+      close(c->stdin_fd);
+    if(c->stdout_fd >= 0)
+      close(c->stdout_fd);
+    if(c->stderr_fd >= 0)
+      close(c->stderr_fd);
     free(c);
+  }
   if(data)
     free_start_data(data);
-  // no care about EBADF, ensure to close all opened fd
-  close(pexec[0]);
-  close(pexec[1]);
-  close(pin[0]);
-  close(pin[1]);
-  close(pout[0]);
-  close(pout[1]);
-  close(perr[0]);
-  close(perr[1]);
-  
-  if(msg)
-    dump_message(msg);
-  
-  if(pid)
-    kill(pid, 9);
+  if(pexec[0] >= 0) close(pexec[0]);
+  if(pexec[1] >= 0) close(pexec[1]);
+  if(pin[0] >= 0) close(pin[0]);
+  if(pin[1] >= 0) close(pin[1]);
+  if(pout[0] >= 0) close(pout[0]);
+  if(pout[1] >= 0) close(pout[1]);
+  if(perr[0] >= 0) close(perr[0]);
+  if(perr[1] >= 0) close(perr[1]);
+
+  if(pid > 0) {
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+  }
   
   msg = create_message(seq, sizeof(struct cmd_fail_info), CTRL_ID);
   
@@ -482,23 +565,36 @@ message *on_cmd_start(conn_node *conn, message *msg) {
  */
 message *on_cmd_signal(conn_node *conn, message *msg) {
   child_node *c;
-  pid_t pid;
   struct cmd_signal_info *info;
-  
+  int sig;
+
+  if(!msg || !msg->data || msg->head.size < sizeof(struct cmd_signal_info)) {
+    print( ERROR, "message too small for cmd_signal_info" );
+    return NULL;
+  }
+
   info = (struct cmd_signal_info *)msg->data;
-  
-  pid = 0;
-  
+  sig = (int) info->signal;
+
+  switch(sig) {
+    case SIGHUP: case SIGINT: case SIGQUIT: case SIGKILL:
+    case SIGTERM: case SIGUSR1: case SIGUSR2:
+    case SIGSTOP: case SIGCONT:
+      break;
+    default:
+      print( ERROR, "signal %d not allowed", sig );
+      return NULL;
+  }
+
+  /* Kill while holding the children mutex and only if the child has not
+   * been reaped yet, so the pid cannot be recycled under us. */
   pthread_mutex_lock(&(conn->children.control.mutex));
   for(c=(child_node *)conn->children.list.head;c && c->id != info->id;c=(child_node *) c->next);
-  if(c)
-    pid = c->pid;
-  pthread_mutex_unlock(&(conn->children.control.mutex));
-  
-  if(pid && kill(pid, info->signal)) {
-    print( ERROR, "kill(%du, %d): %s", pid, info->signal, strerror(errno) );
+  if(c && c->pid > 0 && !c->exited && kill(c->pid, sig)) {
+    print( ERROR, "kill(%d, %d): %s", (int) c->pid, sig, strerror(errno) );
   }
-  
+  pthread_mutex_unlock(&(conn->children.control.mutex));
+
   return NULL;
 }
 
@@ -510,7 +606,12 @@ message *on_cmd_signal(conn_node *conn, message *msg) {
  */
 int on_command_request(conn_node *c, message *msg) {
   message *reply;
-  
+
+  if(!msg || !msg->data || msg->head.size < 1) {
+    print( ERROR, "empty command message" );
+    return -1;
+  }
+
   switch(msg->data[0]) {
     case CMD_START:
       reply = on_cmd_start(c, msg);
@@ -529,7 +630,6 @@ int on_command_request(conn_node *c, message *msg) {
   
   if(enqueue_message(&(c->outcoming), reply)) {
     print( ERROR, "cannot enqueue message" );
-    dump_message(reply);
     free_message(reply);
     return -1;
   }

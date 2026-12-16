@@ -47,6 +47,19 @@
 
 list users;
 
+/* Constant-time credential comparison (lengths are not secret here). */
+static int credentials_equal(const char *expected, size_t expected_len,
+                             const char *given) {
+  size_t i;
+  unsigned char diff = 0;
+
+  if(strlen(given) != expected_len)
+    return 0;
+  for(i = 0; i < expected_len; i++)
+    diff |= (unsigned char) (expected[i] ^ given[i]);
+  return diff == 0;
+}
+
 /**
  * @brief load a user from a line
  * @param line the line to parse
@@ -76,8 +89,18 @@ int load_user(char *line) {
   *colon = '\0';
   colon++;
   
-  if(!(l->user = strdup(line)) || !(l->pswd_hash = strdup(colon))) {
+  if(!line[0] || !colon[0]) {
+    print( ERROR, "empty username or password hash" );
+    free(l);
+    return -1;
+  }
+
+  l->user = strdup(line);
+  l->pswd_hash = strdup(colon);
+  if(!l->user || !l->pswd_hash) {
     print( ERROR, "strdup: %s", strerror(errno) );
+    free(l->user);
+    free(l->pswd_hash);
   } else {
     l->user_len = strlen(l->user);
     l->hash_len = strlen(l->pswd_hash);
@@ -115,7 +138,7 @@ int load_users() {
     }
     while((line = get_line_from_buffer(&b))) {
       if(load_user(line)) {
-        print( ERROR, "cannot load user from \"%s\"", line );
+        print( ERROR, "cannot load user (line not logged: it holds credentials)" );
       }
       free(line);
     }
@@ -164,7 +187,6 @@ int on_unathorized_request(conn_node *c, message *m __attribute__((unused))) {
   
   if(enqueue_message(&(c->outcoming), reply)) {
     print( ERROR, "cannot enqueue messages" );
-    dump_message(reply);
     free_message(reply);
     return -1;
   }
@@ -186,6 +208,13 @@ int on_auth_request(conn_node *c, message *m) {
   struct auth_info * auth_info;
   message *reply;
   
+  if(!m || !m->data || m->head.size < sizeof(struct auth_info)) {
+    print( ERROR, "message too small for auth_info" );
+    reply_code = AUTH_FAIL;
+    ret = 0;
+    goto send_response;
+  }
+
   auth_info = (struct auth_info *) m->data;
   reply_code = AUTH_FAIL;
   ret = 0;
@@ -195,15 +224,14 @@ int on_auth_request(conn_node *c, message *m) {
   
   if(!user || !pswd_hash) {
     print( ERROR, "missing authentication credentials" );
-    dump_message(m);
     goto send_response;
   }
   
   for(l=(login *) users.head;l && strncmp(l->user, user, l->user_len + 1);l=(login *) l->next);
-  
+
   if(!l) {
-    print( ERROR, "unkown username: \"%s\"", user );
-  } else if(strncmp(l->pswd_hash, pswd_hash, l->hash_len + 1)) {
+    print( ERROR, "unknown username" );
+  } else if(!credentials_equal(l->pswd_hash, l->hash_len, pswd_hash)) {
     print( ERROR, "wrong password hash" );
   } else {
     reply_code = AUTH_OK;
@@ -211,7 +239,7 @@ int on_auth_request(conn_node *c, message *m) {
     c->logged = 1;
     pthread_mutex_unlock(&(c->control.mutex));
 #ifndef NDEBUG
-    print( DEBUG, "user \"%s\" logged in", user );
+    print( DEBUG, "user logged in" );
 #endif
   }
   
@@ -232,7 +260,6 @@ int on_auth_request(conn_node *c, message *m) {
   
   if(enqueue_message(&(c->outcoming), reply)) {
     print( ERROR, "cannot enqueue message" );
-    dump_message(reply);
     free_message(reply);
     ret = -1;
   }

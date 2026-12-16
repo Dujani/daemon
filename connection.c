@@ -22,6 +22,10 @@
 #include <pthread.h>
 #include <string.h>
 #include <stdio.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+
+#define MAX_CONNECTIONS 16
 
 #include <csploit/logger.h>
 #include <csploit/list.h>
@@ -42,7 +46,14 @@ struct connection_list connections;
  */
 void stop_connection(conn_node *c) {
   stop_children(c); // stop children and wait them to gracefully exits.
-  close(c->fd); // stop the reader
+  /* shutdown() wakes the reader; the reader thread is the sole closer of
+   * c->fd (the old code closed it here and again in the reader, risking
+   * closing a recycled fd).  Also unfreeze writer/reader waiters. */
+  shutdown(c->fd, SHUT_RDWR);
+  pthread_mutex_lock(&(c->control.mutex));
+  c->freeze = 0;
+  pthread_mutex_unlock(&(c->control.mutex));
+  pthread_cond_broadcast(&(c->control.cond));
   control_deactivate(&(c->control));
   control_deactivate(&(c->incoming.control));   // stop the worker
   control_deactivate(&(c->outcoming.control));  // stop the writer
@@ -56,9 +67,20 @@ void stop_connection(conn_node *c) {
  * otherwise they will access to free'd memory.
  */
 void free_connection(conn_node *c) {
+  msg_node *mn;
+
+  while((mn = (msg_node *) queue_get(&(c->incoming.list)))) {
+    free_message(mn->msg);
+    free(mn);
+  }
+  while((mn = (msg_node *) queue_get(&(c->outcoming.list)))) {
+    free_message(mn->msg);
+    free(mn);
+  }
   control_destroy(&(c->control));
   control_destroy(&(c->incoming.control));
   control_destroy(&(c->outcoming.control));
+  control_destroy(&(c->children.control));
   free(c);
 }
 
@@ -113,17 +135,16 @@ void *connection_writer(void *arg) {
     
     pthread_mutex_lock(&(c->control.mutex));
     
-    while(c->freeze) {
+    while(c->freeze && c->outcoming.control.active) {
       pthread_cond_wait(&(c->control.cond), &(c->control.mutex));
     }
-    
+
     pthread_mutex_unlock(&(c->control.mutex));
-    
+
     msg = mn->msg;
     
     if(send_message(c->fd, msg)) {
       print( ERROR, "cannot send the following message" );
-      dump_message(msg);
     }
     
     free_message(msg);
@@ -176,12 +197,10 @@ void *connection_worker(void *arg) {
     if(IS_CTRL(msg)) {
       if(on_control_request(c, msg)) {
         print( ERROR, "cannot handle the following control message" );
-        dump_message(msg);
       }
     } else {
       if(on_child_message(c, msg)) {
         print( ERROR, "cannot handle the following message" );
-        dump_message(msg);
       }
     }
     
@@ -228,9 +247,9 @@ void *connection_reader(void *arg) {
     pthread_mutex_unlock(&(c->control.mutex));
     
     if(enqueue_message(&(c->incoming), msg)) {
-      print( ERROR, "cannot enqueue received message" );
-      dump_message(msg);
+      print( ERROR, "cannot enqueue received message, closing connection" );
       free_message(msg);
+      break;
     }
   }
   
@@ -270,58 +289,87 @@ void *connection_reader(void *arg) {
 int serve_new_client(int fd) {
   conn_node *c;
   pthread_t dummy;
-  int writer_created, worker_created;
-  
-  
+  int writer_created, worker_created, reader_created, err;
+  struct timeval send_timeout;
+
+  writer_created = worker_created = reader_created = 0;
+
   pthread_mutex_lock(&(connections.control.mutex));
-  writer_created = connections.control.active; // OPTIMIZATION
-  pthread_mutex_unlock(&(connections.control.mutex));
-  
-  if(!writer_created) {
+  if(!connections.control.active) {
+    pthread_mutex_unlock(&(connections.control.mutex));
     print( ERROR, "connections disabled" );
     return -1;
   }
-  
-  writer_created = worker_created = 0;
-  
+  {
+    conn_node *existing;
+    int count = 0;
+    for(existing=(conn_node *) connections.list.head; existing;
+        existing=(conn_node *) existing->next)
+      count++;
+    if(count >= MAX_CONNECTIONS) {
+      pthread_mutex_unlock(&(connections.control.mutex));
+      print( ERROR, "too many connections" );
+      return -1;
+    }
+  }
+  pthread_mutex_unlock(&(connections.control.mutex));
+
+  /* a stuck peer must not pin the writer thread forever */
+  send_timeout.tv_sec = 30;
+  send_timeout.tv_usec = 0;
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+
   c = malloc(sizeof(conn_node));
-  
+
   if(!c) {
     print( ERROR, "malloc: %s", strerror(errno) );
     return -1;
   }
 
   memset(c, 0, sizeof(conn_node));
-  
-  if(control_init(&(c->control)) || control_init(&(c->incoming.control)) ||
-    control_init(&(c->outcoming.control))) {
-    print( ERROR, "cannot init cotnrols" );
-    free_connection(c);
-    return -1;
+  c->fd = fd;
+
+  if(control_init(&(c->control)))
+    goto init_error;
+  if(control_init(&(c->incoming.control)))
+    goto init_error;
+  if(control_init(&(c->outcoming.control)))
+    goto init_error;
+  if(control_init(&(c->children.control)))
+    goto init_error;
+
+  pthread_mutex_lock(&(connections.control.mutex));
+
+  /* pthread_create returns 0 on success and an error number otherwise;
+   * the old code stored that value in *_created, inverting the meaning
+   * and freeing the connection while its threads were using it. */
+  err = pthread_create(&dummy, NULL, &connection_writer, (void *)c);
+  writer_created = (err == 0);
+  if(!err) {
+    err = pthread_create(&dummy, NULL, &connection_worker, (void *)c);
+    worker_created = (err == 0);
+  }
+  if(!err) {
+    err = pthread_create(&dummy, NULL, &connection_reader, (void *)c);
+    reader_created = (err == 0);
   }
 
-  c->fd = fd;
-  
-  pthread_mutex_lock(&(connections.control.mutex));
-  
-  if( (writer_created = pthread_create(&dummy, NULL, &connection_writer, (void *)c)) ||
-      (worker_created = pthread_create(&dummy, NULL, &connection_worker, (void *)c)) ||
-      pthread_create(&dummy, NULL, &connection_reader, (void *)c)) {
+  if(err) {
     pthread_mutex_unlock(&(connections.control.mutex));
-    print( ERROR, "pthread_create: %s", strerror(errno) );
+    print( ERROR, "pthread_create: %s", strerror(err) );
     goto create_error;
   }
-  
+
   list_add(&(connections.list), (node *) c);
-  
+
   pthread_mutex_unlock(&(connections.control.mutex));
 
   pthread_cond_broadcast(&(connections.control.cond));
-  
+
   return 0;
-  
+
   create_error:
-  
+
   if(writer_created || worker_created) {
     stop_connection(c);
     pthread_mutex_lock(&(c->control.mutex));
@@ -330,8 +378,13 @@ int serve_new_client(int fd) {
     }
     pthread_mutex_unlock(&(c->control.mutex));
   }
-  
+  if(!reader_created)
+    close(c->fd);
   free_connection(c);
-  
+  return -1;
+
+  init_error:
+  print( ERROR, "cannot init controls" );
+  free(c);
   return -1;
 }

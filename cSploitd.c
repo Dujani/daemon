@@ -115,8 +115,13 @@ int main(int argc, char **argv) {
       print( FATAL, "fork: %s", strerror(errno) );
       return EXIT_FAILURE;
     } else if(pid) {
+      ssize_t notified;
       close(pipefd[1]);
-      if(!read(pipefd[0], &clfd, 1))
+      do {
+        notified = read(pipefd[0], &clfd, 1);
+      } while(notified < 0 && errno == EINTR);
+      close(pipefd[0]);
+      if(notified != 1)
         return EXIT_FAILURE;
       return EXIT_SUCCESS;
     }
@@ -176,7 +181,7 @@ int main(int argc, char **argv) {
     return EXIT_FAILURE;
   }
   
-  if(listen(sockfd, 5)) {
+  if(listen(sockfd, 16)) {
     print( FATAL, "listen: %s", strerror(errno) );
     close(sockfd);
     unlink(SOCKET_PATH);
@@ -203,6 +208,13 @@ int main(int argc, char **argv) {
   
   while(1) {
     if((clfd=accept(sockfd, NULL, NULL)) < 0) {
+      if(errno == EINTR)
+        continue;
+      if(errno == EMFILE || errno == ENFILE || errno == ECONNABORTED) {
+        print( WARNING, "accept: %s", strerror(errno) );
+        sleep(1);
+        continue;
+      }
       if(errno == EINVAL) {
 #ifndef NDEBUG
         print( DEBUG, "socket closed" );

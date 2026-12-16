@@ -52,6 +52,11 @@ int on_daemon_request(conn_node *c, message *m) {
 
 int on_control_request(conn_node *c, message *m) {
   char logged;
+
+  if(!m || !m->data || m->head.size < 1) {
+    print( ERROR, "empty control message" );
+    return -1;
+  }
   
   if(m->data[0] == AUTH)
     return on_auth_request(c, m);

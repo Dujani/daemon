@@ -24,6 +24,8 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <limits.h>
 
 #include <csploit/logger.h>
 #include <csploit/list.h>
@@ -45,7 +47,12 @@ int check_handler(handler *h) {
   char *test;
   int ret;
   handler *tmp;
-  
+
+  if(!h || !h->name || !h->name[0] || strlen(h->name) > 128) {
+    print( ERROR, "handler with missing or oversized name" );
+    return -1;
+  }
+
   if(!(h->enabled)) {
     print( WARNING, "handler '%s' disabled", h->name);
     return -1;
@@ -112,11 +119,19 @@ int load_handlers() {
       return -1;
     }
     len += 50;
-    cwd = realloc(cwd, len);
+    {
+      char *bigger = realloc(cwd, len);
+      if(!bigger) {
+        free(cwd);
+        cwd = NULL;
+        break;
+      }
+      cwd = bigger;
+    }
   }
   
   if(!cwd) {
-    print( ERROR, "malloc(%d): %s", len, strerror(errno));
+    print( ERROR, "malloc(%zu): %s", len, strerror(errno));
     return -1;
   }
   
@@ -134,8 +149,8 @@ int load_handlers() {
     }
     
     len = strlen(de->d_name);
-    
-    if(strncmp(de->d_name + (len - 3), ".so", 3))
+
+    if(len <= 3 || strncmp(de->d_name + (len - 3), ".so", 3))
       continue;
     
     if(asprintf(&path, "%s/" HANDLERS_DIR "/%s", cwd, de->d_name) == -1) {
@@ -214,8 +229,14 @@ int send_handlers_list(conn_node *conn) {
   array_size=0;
   
   for(h=(handler *) handlers.head;h;h=(handler *) h->next) {
+    if(!h->name)
+      continue;
     array_size += sizeof(struct hndl_info);
     array_size += strlen(h->name) +1;
+    if(array_size > (size_t) UINT16_MAX - sizeof(struct hndl_list_info)) {
+      print( ERROR, "handlers list too large" );
+      goto exit;
+    }
   }
   
   m = create_message(get_sequence(&(conn->ctrl_seq), &(conn->control.mutex)),
@@ -233,11 +254,13 @@ int send_handlers_list(conn_node *conn) {
   handler_info = handlers_info->list;
   
   for(h=(handler *) handlers.head;h;h=(handler *) h->next) {
+    if(!h->name)
+      continue;
     handler_info->id = h->id;
     handler_info->have_stdin = h->have_stdin;
     handler_info->have_stdout = h->have_stdout;
     
-    strcpy(handler_info->name, h->name);
+    memcpy(handler_info->name, h->name, strlen(h->name) + 1);
     
     handler_info = (struct hndl_info *) (
       ((char *) handler_info) + sizeof(struct hndl_info) + strlen(h->name) + 1);
@@ -245,7 +268,6 @@ int send_handlers_list(conn_node *conn) {
   
   if(enqueue_message(&(conn->outcoming), m)) {
     print( ERROR, "cannot enqueue message" );
-    dump_message(m);
     free_message(m);
   } else {
     ret = 0;
@@ -257,7 +279,12 @@ int send_handlers_list(conn_node *conn) {
 }
 
 int on_handler_request(conn_node *c, message *m) {
-  
+
+  if(!m || !m->data || m->head.size < 1) {
+    print( ERROR, "empty handler message" );
+    return -1;
+  }
+
   switch(m->data[0]) {
     case HNDL_LIST:
       return send_handlers_list(c);

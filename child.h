@@ -42,6 +42,7 @@ typedef struct child_node {
   int stderr_fd;                ///< stderr file descritor of the process
   
   uint16_t seq;                 ///< sent messages sequence number
+  char exited;                  ///< waitpid() already reaped the process
   buffer output_buff;           ///< ::buffer for ::handler.raw_output_parser
 } child_node;
 
