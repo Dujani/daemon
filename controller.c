@@ -28,6 +28,7 @@
 #include "command.h"
 #include "handler.h"
 #include "cSploitd.h"
+#include "auth_protocol.h"
 
 //TODO #incude "module.h"
 
@@ -60,6 +61,9 @@ int on_control_request(conn_node *c, message *m) {
   
   if(m->data[0] == AUTH)
     return on_auth_request(c, m);
+
+  if((unsigned char) m->data[0] == AUTH_RESPONSE)
+    return on_auth_response(c, m);
   
   pthread_mutex_lock(&(c->control.mutex));
   logged = c->logged;
